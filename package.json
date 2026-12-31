@@ -1,0 +1,8 @@
+﻿{
+  "name": "metrogo-data",
+  "private": true,
+  "description": "Automated multi-state GTFS static bundle builder & GitHub Pages host for MetroGo",
+  "dependencies": {
+    "adm-zip": "^0.6.1"
+  }
+}
