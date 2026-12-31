@@ -159,6 +159,19 @@ function simplify(pts, tol) {
   return out;
 }
 
+/**
+ * Maps both standard GTFS route_type (0,2,3,4) and Extended GTFS route_type
+ * (100-117 Rail, 400-405 Metro/Urban Rail, 700-717 Bus, 900-907 Tram/Light Rail,
+ * 1000+ Ferry) into MetroGo's TransitMode. Returns null to skip unsupported modes (ferry).
+ */
+function classifyGtfsRouteType(type, desc) {
+  if (type === 4 || (type >= 1000 && type < 1100)) return null; // Ferry
+  if (type === 0 || (type >= 900 && type < 910)) return 'tram';
+  if (type === 2 || (type >= 100 && type < 120) || (type >= 400 && type < 410)) return 'train';
+  if (/o-?bahn/i.test(desc || '')) return 'obahn';
+  return 'bus';
+}
+
 async function main() {
   let buf;
   if (LOCAL_ZIP) {
@@ -174,100 +187,135 @@ async function main() {
     console.error(`Usage: node scripts/build-gtfs.js --region=${REGION_KEY} <path-to-gtfs.zip>`);
     process.exit(1);
   }
-  let zip = new AdmZip(buf);
-  if (!zip.getEntry('routes.txt')) {
-    // PTV Melbourne's gtfs.zip wraps mode-specific zips (e.g. 2/google_transit.zip = Metro Trains)
-    const nested = zip
+  const rootZip = new AdmZip(buf);
+  let sources = [];
+  if (rootZip.getEntry('routes.txt')) {
+    sources = [{ prefix: '', name: 'root', zip: rootZip }];
+  } else {
+    // PTV Melbourne's gtfs.zip wraps mode-specific zips (1=V/Line, 2=Metro Trains, 3=Yarra Trams, 4=Metro Bus, etc.)
+    const nested = rootZip
       .getEntries()
-      .filter((e) => !e.isDirectory && /google_transit\.zip$/i.test(e.entryName));
+      .filter((e) => !e.isDirectory && /google_transit\.zip$/i.test(e.entryName))
+      .sort((a, b) => a.entryName.localeCompare(b.entryName, undefined, { numeric: true }));
     if (nested.length > 0) {
-      const preferred =
-        nested.find((e) => /^2\/google_transit\.zip$/i.test(e.entryName)) || nested[0];
       console.log(
-        `[${REGION_KEY.toUpperCase()}] Nested GTFS bundle detected (${nested.map((e) => e.entryName).join(', ')}). Using ${preferred.entryName}`
+        `[${REGION_KEY.toUpperCase()}] Merging ${nested.length} nested GTFS feeds: ${nested.map((e) => e.entryName).join(', ')}`
       );
-      zip = new AdmZip(zip.readFile(preferred));
+      sources = nested.map((e) => {
+        const folder = e.entryName.replace(/\/google_transit\.zip$/i, '').replace(/[^a-zA-Z0-9]/g, '');
+        return { prefix: `${folder}_`, name: e.entryName, zip: new AdmZip(rootZip.readFile(e)) };
+      });
+    } else {
+      throw new Error('Missing routes.txt');
     }
   }
-  const read = (name) => {
-    const e = zip.getEntry(name);
-    if (!e) throw new Error('Missing ' + name);
-    return zip.readAsText(e);
+
+  const readOpt = (z, name) => {
+    const e = z.getEntry(name);
+    return e ? z.readAsText(e) : '';
   };
-  const readRows = (name) => {
-    const e = zip.getEntry(name);
-    if (!e) throw new Error('Missing ' + name);
-    return rowsFromBuffer(zip.readFile(e));
+  const readRowsOpt = (z, name) => {
+    const e = z.getEntry(name);
+    return e ? rowsFromBuffer(z.readFile(e)) : [];
   };
 
   // ---- routes
   const routes = []; // kept routes
   const routeIdx = new Map();
-  for (const r of rows(read('routes.txt'))) {
-    const type = +r.route_type;
-    if (type === 4) continue; // ferry (Kangaroo Island) - not bus/train/tram
-    const mode = type === 0 ? 'tram' : type === 2 ? 'train' : /o-?bahn/i.test(r.route_desc || '') ? 'obahn' : 'bus';
-    const def = { tram: 'D92766', train: 'E87722', obahn: '22A856', bus: '0096D6' }[mode];
-    routeIdx.set(r.route_id, routes.length);
-    routes.push({
-      id: r.route_id,
-      c: r.route_short_name || r.route_id,
-      n: r.route_long_name || '',
-      d: r.route_desc || '',
-      m: mode,
-      col: '#' + (r.route_color || def),
-      t: type,
-    });
-  }
-
   // ---- stops
   const stopsRaw = [];
   const stopIdx = new Map();
-  for (const s of rows(read('stops.txt'))) {
-    stopIdx.set(s.stop_id, stopsRaw.length);
-    stopsRaw.push(s);
-  }
-
   // ---- services
   const serviceKeys = [];
   const serviceIdx = new Map();
   const services = [];
-  for (const c of rows(read('calendar.txt'))) {
-    serviceIdx.set(c.service_id, services.length);
-    serviceKeys.push(c.service_id);
-    services.push({
-      d: [c.monday, c.tuesday, c.wednesday, c.thursday, c.friday, c.saturday, c.sunday].join(''),
-      s: +c.start_date, e: +c.end_date, a: [], x: [],
-    });
-  }
-  for (const c of rows(read('calendar_dates.txt'))) {
-    let i = serviceIdx.get(c.service_id);
-    if (i === undefined) { // service defined only via calendar_dates
-      i = services.length; serviceIdx.set(c.service_id, i); serviceKeys.push(c.service_id);
-      services.push({ d: '0000000', s: 0, e: 0, a: [], x: [] });
-    }
-    (c.exception_type === '1' ? services[i].a : services[i].x).push(+c.date);
-  }
-
   // ---- trips
   const trips = new Map();
-  for (const t of rows(read('trips.txt'))) {
-    if (!routeIdx.has(t.route_id)) continue;
-    trips.set(t.trip_id, {
-      id: t.trip_id, route: t.route_id, service: serviceIdx.get(t.service_id), head: t.trip_headsign || '',
-      dir: +t.direction_id || 0, shape: t.shape_id, times: [],
-    });
-  }
 
-  // ---- stop_times
-  console.log('Reading stop_times…');
-  for (const st of readRows('stop_times.txt')) {
-    const t = trips.get(st.trip_id);
-    if (!t) continue;
-    const si = stopIdx.get(st.stop_id);
-    if (si === undefined) continue;
-    const dep = toSec(st.departure_time), arr = toSec(st.arrival_time);
-    t.times.push([+st.stop_sequence, si, dep == null ? arr : dep]);
+  for (const src of sources) {
+    const { prefix, zip } = src;
+    const routesTxt = readOpt(zip, 'routes.txt');
+    if (!routesTxt) continue;
+
+    for (const r of rows(routesTxt)) {
+      const type = +r.route_type;
+      const mode = classifyGtfsRouteType(type, r.route_desc);
+      if (!mode) continue;
+      const def = { tram: 'D92766', train: 'E87722', obahn: '22A856', bus: '0096D6' }[mode];
+      const rid = prefix + r.route_id;
+      routeIdx.set(rid, routes.length);
+      routes.push({
+        id: rid,
+        c: r.route_short_name || r.route_id,
+        n: r.route_long_name || '',
+        d: r.route_desc || '',
+        m: mode,
+        col: '#' + (r.route_color || def),
+        t: type,
+      });
+    }
+
+    const stopsTxt = readOpt(zip, 'stops.txt');
+    if (stopsTxt) {
+      for (const s of rows(stopsTxt)) {
+        const sid = prefix + s.stop_id;
+        stopIdx.set(sid, stopsRaw.length);
+        stopsRaw.push({
+          ...s,
+          stop_id: sid,
+          parent_station: s.parent_station ? prefix + s.parent_station : '',
+        });
+      }
+    }
+
+    const calTxt = readOpt(zip, 'calendar.txt');
+    if (calTxt) {
+      for (const c of rows(calTxt)) {
+        const svid = prefix + c.service_id;
+        serviceIdx.set(svid, services.length);
+        serviceKeys.push(svid);
+        services.push({
+          d: [c.monday, c.tuesday, c.wednesday, c.thursday, c.friday, c.saturday, c.sunday].join(''),
+          s: +c.start_date, e: +c.end_date, a: [], x: [],
+        });
+      }
+    }
+
+    const calDatesTxt = readOpt(zip, 'calendar_dates.txt');
+    if (calDatesTxt) {
+      for (const c of rows(calDatesTxt)) {
+        const svid = prefix + c.service_id;
+        let i = serviceIdx.get(svid);
+        if (i === undefined) {
+          i = services.length; serviceIdx.set(svid, i); serviceKeys.push(svid);
+          services.push({ d: '0000000', s: 0, e: 0, a: [], x: [] });
+        }
+        (c.exception_type === '1' ? services[i].a : services[i].x).push(+c.date);
+      }
+    }
+
+    const tripsTxt = readOpt(zip, 'trips.txt');
+    if (tripsTxt) {
+      for (const t of rows(tripsTxt)) {
+        const rid = prefix + t.route_id;
+        if (!routeIdx.has(rid)) continue;
+        const tid = prefix + t.trip_id;
+        trips.set(tid, {
+          id: tid, route: rid, service: serviceIdx.get(prefix + t.service_id), head: t.trip_headsign || '',
+          dir: +t.direction_id || 0, shape: t.shape_id ? prefix + t.shape_id : '', times: [],
+        });
+      }
+    }
+
+    console.log(`Reading stop_times${src.name !== 'root' ? ` (${src.name})` : ''}…`);
+    for (const st of readRowsOpt(zip, 'stop_times.txt')) {
+      const t = trips.get(prefix + st.trip_id);
+      if (!t) continue;
+      const si = stopIdx.get(prefix + st.stop_id);
+      if (si === undefined) continue;
+      const dep = toSec(st.departure_time), arr = toSec(st.arrival_time);
+      t.times.push([+st.stop_sequence, si, dep == null ? arr : dep]);
+    }
   }
 
   // ---- group trips by route / pattern
@@ -304,11 +352,15 @@ async function main() {
   const needed = new Set();
   for (const pr of perRoute.values()) for (const s of pr.shapes) needed.add(s);
   const rawShapes = new Map();
-  for (const sp of readRows('shapes.txt')) {
-    if (!needed.has(sp.shape_id)) continue;
-    let a = rawShapes.get(sp.shape_id);
-    if (!a) { a = []; rawShapes.set(sp.shape_id, a); }
-    a.push([+sp.shape_pt_sequence, +sp.shape_pt_lat, +sp.shape_pt_lon]);
+  for (const src of sources) {
+    const { prefix, zip } = src;
+    for (const sp of readRowsOpt(zip, 'shapes.txt')) {
+      const shid = prefix + sp.shape_id;
+      if (!needed.has(shid)) continue;
+      let a = rawShapes.get(shid);
+      if (!a) { a = []; rawShapes.set(shid, a); }
+      a.push([+sp.shape_pt_sequence, +sp.shape_pt_lat, +sp.shape_pt_lon]);
+    }
   }
   const shapeOut = new Map();
   for (const [id, pts] of rawShapes) {
@@ -369,8 +421,8 @@ async function main() {
     };
   });
 
-  const feedInfoEntry = zip.getEntry('feed_info.txt');
-  const feedInfo = feedInfoEntry ? [...rows(zip.readAsText(feedInfoEntry))][0] || {} : {};
+  const feedInfoEntry = sources[0]?.zip.getEntry('feed_info.txt');
+  const feedInfo = feedInfoEntry ? [...rows(sources[0].zip.readAsText(feedInfoEntry))][0] || {} : {};
   const index = {
     version: feedInfo.feed_version, start: +feedInfo.feed_start_date, end: +feedInfo.feed_end_date,
     built: new Date().toISOString(), routes, stops, services,
